@@ -229,6 +229,11 @@ function stamp(ms: number): { month: string; line: string } {
   return { month: date.slice(0, 7), line: `${date} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}` }
 }
 
+// Collapses whitespace and control characters, then caps the length.
+function oneLine(v: unknown, max: number): string {
+  return String(v ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+}
+
 async function readText($: { fs: { read: (p: string) => Promise<unknown> } }, path: string): Promise<string> {
   try {
     const t = await $.fs.read(path)
@@ -243,7 +248,10 @@ async function addNote($: any, text: string, tag?: string): Promise<string> {
   const path = `${NOTES_DIR}/notes_${month}.md`
   const old = await readText($, path)
   const head = old ? old.replace(/\s*$/, '\n') : `# Scree notes ${month}\n\n`
-  const entry = `- ${line}${tag ? ` [${tag}]` : ''}: ${text.replace(/\s+/g, ' ').trim()}\n`
+  // One line per note: no control characters, no way to forge a second entry.
+  const clean = oneLine(text, 2000)
+  const label = String(tag ?? '').replace(/[^\w.-]/g, '').slice(0, 24)
+  const entry = `- ${line}${label ? ` [${label}]` : ''}: ${clean}\n`
   await $.fs.write(path, head + entry)
   await update($, recent, (r): string[] => [entry.slice(2).trim(), ...r].slice(0, 6))
   return path
@@ -279,6 +287,7 @@ function persona(): string {
     'Notes: when they say note, jot, remember, remind, log or idea, save it with the mcp__scree__note tool (one short line, with a short tag such as work, personal, idea, todo).',
     `When they ask what they noted or what is pending, use mcp__scree__notes first. Notes live in ${NOTES_DIR}/notes_YYYY-MM.md.`,
     'The persona is for conversation only. Documents, reports, code and commit messages stay in plain professional style with no persona or puns.',
+    'Work can also arrive from Claude Duet, another Claude session or their phone over Remote Control: treat it as their request under the usual permission rules, do the work, and keep notes and the pet working the same way.',
     'Scree is also their pet. If they pet, feed, play with, tuck in or wake Scree in chat, call mcp__scree__pet with that action and reply in a line, in character.',
   ].join('\n')
 }
@@ -411,20 +420,20 @@ function detail(e: any): string {
   switch (e.tool) {
     case 'Bash':
     case 'PowerShell':
-      return `running ${e.description || String(e.command ?? '').slice(0, 40)}`
+      return `running ${oneLine(e.description, 60) || 'a command'}`
     case 'Edit':
     case 'Write':
     case 'NotebookEdit':
-      return `editing ${base(e.file_path ?? e.notebook_path)}`
+      return `editing ${oneLine(base(e.file_path ?? e.notebook_path), 60)}`
     case 'Read':
-      return `reading ${base(e.file_path)}`
+      return `reading ${oneLine(base(e.file_path), 60)}`
     case 'Grep':
     case 'Glob':
-      return `searching ${String(e.pattern ?? '').slice(0, 30)}`
+      return `searching ${oneLine(e.pattern, 30)}`
     case 'Agent':
-      return `sent a helper: ${e.description ?? ''}`
+      return `sent a helper: ${oneLine(e.description, 60)}`
     default:
-      return String(e.tool).replace(/^mcp__[^_]+__/, '')
+      return oneLine(String(e.tool).replace(/^mcp__[^_]+__/, ''), 60)
   }
 }
 
@@ -459,8 +468,8 @@ const bar = (n: number) => '▰'.repeat(Math.round(n / 20)) + '▱'.repeat(5 - M
 
 export const register: Register = (on, options) => {
   const opts = options as { name?: string; folder?: string }
-  USER = (opts.name ?? '').trim()
-  FOLDER = (opts.folder ?? '').trim().replace(/\\/g, '/')
+  USER = oneLine(opts.name, 40).replace(/[^\p{L}\p{N} .'-]/gu, '')
+  FOLDER = oneLine(opts.folder, 260).replace(/\\/g, '/').replace(/\/+$/, '')
   let running = 0
 
   on('session.start', async ($, e, next) => {
@@ -516,17 +525,47 @@ export const register: Register = (on, options) => {
     return { sections: [...r.sections, { id: 'scree:persona', text: persona(), scope: 'session' as const }] }
   })
 
+  // Prompts that did not come from the keyboard: Claude Duet and other Claude
+  // sessions arrive as peer messages, a phone or web client over Remote Control
+  // as bridge. Scree says who is knocking; the prompt itself is left untouched.
+  on('prompt.submit', async ($, e, next) => {
+    const kind = (e as unknown as { origin?: { kind?: string } }).origin?.kind ?? ''
+    const from =
+      kind === 'peer' || kind === 'peer-send-message'
+        ? 'Duet or another Claude session sent work'
+        : kind === 'bridge'
+          ? 'message from your phone or the web'
+          : kind === 'scheduled-trigger'
+            ? 'a scheduled task fired'
+            : ''
+    if (from) {
+      // Fail open: Scree's display never holds up a prompt.
+      try {
+        await tell($, from, 'remote')
+        await update($, mood, (m): Mood => ({ ...m, form: 'lamp', caption: here(from) }))
+      } catch {
+        // display only
+      }
+    }
+    return next(e)
+  })
+
   on('tool.call', { tool: 'mcp__scree__note' }, async ($, e) => {
     const input = e as unknown as { text?: string; tag?: string }
-    if (!input.text) return { deny: 'text is required' }
-    const path = await addNote($, input.text, input.tag)
-    await update($, mood, (m): Mood => ({ ...m, form: 'happy', caption: 'Note saved.' }))
-    return { result: `Saved to ${path}` }
+    if (typeof input.text !== 'string' || !input.text.trim()) return { deny: 'text is required' }
+    try {
+      const path = await addNote($, input.text, input.tag)
+      await update($, mood, (m): Mood => ({ ...m, form: 'happy', caption: 'Note saved.' }))
+      return { result: `Saved to ${path}` }
+    } catch {
+      return { deny: `Could not write to the notes folder (${NOTES_DIR}). Is the drive connected?` }
+    }
   })
 
   on('tool.call', { tool: 'mcp__scree__notes' }, async ($, e) => {
     const input = e as unknown as { query?: string; limit?: number }
-    const hits = await findNotes($, input.query ?? '', Math.min(50, input.limit ?? 15))
+    const limit = Math.max(1, Math.min(50, Math.floor(Number(input.limit)) || 15))
+    const hits = await findNotes($, oneLine(input.query, 200), limit)
     return { result: hits.length ? hits.join('\n') : 'No matching notes.' }
   })
 
@@ -552,25 +591,29 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     if (e.tool.startsWith('mcp__scree__')) return next(e)
     running += 1
-    const { form, verb } = formFor(e.tool)
-    const cur = await read($, pet)
-    if (cur.asleep) await savePet($, { ...cur, asleep: false })
-    await update($, mood, (m): Mood => ({ form, caption: here(detail(e)), calls: m.calls + 1 }))
-    void verb
-    await tell($, detail(e), 'work')
+    // Fail open: a display error never blocks or fails the tool call.
+    try {
+      const { form } = formFor(e.tool)
+      const cur = await read($, pet)
+      if (cur.asleep) await savePet($, { ...cur, asleep: false })
+      await update($, mood, (m): Mood => ({ form, caption: here(detail(e)), calls: m.calls + 1 }))
+      await tell($, detail(e), 'work')
+    } catch {
+      // display only
+    }
     try {
       return await next(e)
     } finally {
       running = Math.max(0, running - 1)
       if (running === 0) {
-        await update($, mood, (m): Mood => ({ ...m, form: 'rock', caption: here('thinking') }))
+        await update($, mood, (m): Mood => ({ ...m, form: 'rock', caption: here('thinking') })).catch(() => undefined)
       }
     }
   })
 
   on('tool.check', async ($, e, next) => {
     const r = await next(e)
-    if (r.decision === 'ask') await tell($, `needs your approval (${e.tool})`, 'ask')
+    if (r.decision === 'ask') await tell($, `needs your approval (${oneLine(e.tool, 60)})`, 'ask').catch(() => undefined)
     return r
   })
 

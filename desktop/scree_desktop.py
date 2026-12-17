@@ -5,17 +5,22 @@ in any running Claude Code session: Scree's animated form, a ring that fills
 with the 5-hour usage window, and session updates in a speech bubble.
 Pet actions (right-click menu, double-click) go to inbox.txt for the mod.
 Run with pyw so no console window opens.
+
+live.json is treated as untrusted input: it is size-capped, reduced to known
+fields, drawn as text (never as HTML), and the page runs under a
+Content-Security-Policy with no network access and no navigation.
 """
 import ctypes
 import json
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QGuiApplication
-from PySide6.QtWebEngineCore import QWebEnginePage
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QMenu
 
@@ -24,8 +29,13 @@ LIVE = DIR / "live.json"
 INBOX = DIR / "inbox.txt"
 POS = DIR / "desktop_pos.json"
 W, H = 240, 310
+MAX_LIVE = 256 * 1024
+ACTIONS = ("pet", "feed", "play", "sleep", "wake")
+NONCE = secrets.token_urlsafe(16)
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8"><style>
+PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-__NONCE__'; base-uri 'none'; form-action 'none'">
+<style>
 html,body{margin:0;background:transparent;overflow:hidden;font-family:'Segoe UI',sans-serif;user-select:none}
 #wrap{display:flex;flex-direction:column;align-items:center}
 #bubble{max-width:216px;min-height:16px;margin:4px 0 2px;background:rgba(28,28,28,.9);color:#f3efe6;font-size:12px;
@@ -54,19 +64,35 @@ html,body{margin:0;background:transparent;overflow:hidden;font-family:'Segoe UI'
  <div id="pet"></div>
 </div>
 <div id="bar">
- <button title="Chat with Claude" onclick="go('chat')"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+ <button id="chat" title="Chat with Claude"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
  <span class="sep"></span>
- <button title="Talk (voice typing)" onclick="go('voice')"><svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg></button>
+ <button id="voice" title="Talk (voice typing)"><svg viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg></button>
 </div></div>
-<script>
+<script nonce="__NONCE__">
 function go(a){location.href='scree://'+a}
 const stage=document.getElementById('stage'),pet=document.getElementById('pet'),bub=document.getElementById('bubble');
+document.getElementById('chat').addEventListener('click',()=>go('chat'));
+document.getElementById('voice').addEventListener('click',()=>go('voice'));
 stage.addEventListener('mousedown',e=>{if(e.button===0&&e.detail===1)go('drag')});
 stage.addEventListener('dblclick',()=>go('pet'));
 let lastForm='',lastNews=0,hideT=0,sticky=false,state={};
-const C=2*Math.PI*91, COL={work:'#8fb3ff',ask:'#ffb347',done:'#7bd88f',warn:'#ff6b6b'};
-function show(html,ms,stick){bub.innerHTML=html;bub.classList.add('show');clearTimeout(hideT);sticky=!!stick;
+const C=2*Math.PI*91, COL={work:'#8fb3ff',ask:'#ffb347',done:'#7bd88f',warn:'#ff6b6b',remote:'#c9a6ff'};
+// Text only: nothing from live.json is ever parsed as HTML here.
+function show(text,ms,stick,color){
+  bub.textContent='';
+  if(color){const s=document.createElement('span');s.className='dot';s.style.background=color;bub.appendChild(s)}
+  bub.appendChild(document.createTextNode(String(text)));
+  bub.classList.add('show');clearTimeout(hideT);sticky=!!stick;
   if(!stick)hideT=setTimeout(()=>bub.classList.remove('show'),ms)}
+// The sprite is parsed as SVG, stripped of anything active, then adopted.
+function setSvg(src){
+  const doc=new DOMParser().parseFromString(String(src),'image/svg+xml'),el=doc.documentElement;
+  if(!el||el.nodeName!=='svg'||doc.querySelector('parsererror'))return false;
+  doc.querySelectorAll('script,foreignObject,iframe,a,image,use,style,link,set').forEach(n=>n.remove());
+  doc.querySelectorAll('*').forEach(n=>{for(const a of [...n.attributes]){
+    if(/^on/i.test(a.name)||/href$/i.test(a.name)||a.name==='style')n.removeAttribute(a.name)}});
+  el.setAttribute('width','160');el.setAttribute('height','152');
+  pet.replaceChildren(document.importNode(el,true));return true}
 bub.addEventListener('click',()=>{sticky=false;bub.classList.remove('show')});
 stage.addEventListener('mouseenter',()=>{ if(sticky)return;
   const f=(state.limits||[]).find(l=>l.kind==='five_hour');
@@ -77,17 +103,17 @@ stage.addEventListener('mouseenter',()=>{ if(sticky)return;
 stage.addEventListener('mouseleave',()=>{if(!sticky)bub.classList.remove('show')});
 window.scree=(d)=>{
   state=d;
-  if(d.svg&&d.form!==lastForm){pet.innerHTML=d.svg.replace('<svg ','<svg width="160" height="152" ');lastForm=d.form}
+  if(d.svg&&d.form!==lastForm&&setSvg(d.svg))lastForm=d.form;
   const f=(d.limits||[]).find(l=>l.kind==='five_hour');
-  const pct=f?Math.min(100,f.percentUsed):0, arc=document.getElementById('arc');
+  const pct=f?Math.max(0,Math.min(100,Number(f.percentUsed)||0)):0, arc=document.getElementById('arc');
   arc.setAttribute('stroke-dasharray',(C*pct/100).toFixed(1)+' '+C.toFixed(1));
   arc.setAttribute('stroke',pct>=90?'#ff6b6b':pct>=70?'#ffb347':'#e9c78f');
   const n=d.news;
   if(n&&n.t&&n.t!==lastNews){lastNews=n.t;
-    const ms={work:2500,done:9000,warn:9000}[n.kind]||4000;
-    show('<span class="dot" style="background:'+(COL[n.kind]||'#aaa')+'"></span>'+n.text.replace(/</g,'&lt;'),ms,n.kind==='ask')}
+    const ms={work:2500,done:9000,warn:9000,remote:9000}[n.kind]||4000;
+    show(n.text,ms,n.kind==='ask',COL[n.kind]||'#aaa')}
 };
-</script></body></html>"""
+</script></body></html>""".replace("__NONCE__", NONCE)
 
 
 def press_win_h():
@@ -99,16 +125,54 @@ def press_win_h():
     k(0x5B, 0, 2, 0)
 
 
+def _text(v, limit):
+    return v[:limit] if isinstance(v, str) else ""
+
+
+def _num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def clean(d):
+    """Reduce live.json to the fields the page uses, with types and sizes checked."""
+    if not isinstance(d, dict):
+        return None
+    pet = d.get("pet") if isinstance(d.get("pet"), dict) else {}
+    limits = []
+    for item in (d.get("limits") if isinstance(d.get("limits"), list) else [])[:4]:
+        if isinstance(item, dict):
+            limits.append({
+                "kind": _text(item.get("kind"), 20),
+                "percentUsed": _num(item.get("percentUsed")),
+                "resetsAt": _text(item.get("resetsAt"), 40),
+            })
+    news = d.get("news") if isinstance(d.get("news"), dict) else {}
+    return {
+        "t": _num(d.get("t")),
+        "form": _text(d.get("form"), 16),
+        "caption": _text(d.get("caption"), 160),
+        "pet": {"asleep": bool(pet.get("asleep"))},
+        "limits": limits,
+        "news": {"text": _text(news.get("text"), 160), "kind": _text(news.get("kind"), 12), "t": _num(news.get("t"))},
+        "svg": _text(d.get("svg"), 60000),
+    }
+
+
 class Page(QWebEnginePage):
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
 
     def acceptNavigationRequest(self, url, nav_type, is_main):
-        if url.scheme() == "scree":
+        scheme = url.scheme()
+        if scheme == "scree":
             self.owner.command(url.host())
             return False
-        return super().acceptNavigationRequest(url, nav_type, is_main)
+        # Only the page set by setHtml may load; nothing navigates anywhere else.
+        return is_main and scheme in ("data", "about")
+
+    def createWindow(self, _type):
+        return None
 
 
 class Pet(QWebEngineView):
@@ -118,7 +182,14 @@ class Pet(QWebEngineView):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet("background:transparent")
         self.setPage(Page(self))
+        s = self.page().settings()
+        A = QWebEngineSettings.WebAttribute
+        for attr in (A.LocalContentCanAccessRemoteUrls, A.LocalContentCanAccessFileUrls, A.JavascriptCanOpenWindows,
+                     A.JavascriptCanAccessClipboard, A.JavascriptCanPaste, A.PluginsEnabled, A.LocalStorageEnabled,
+                     A.AllowRunningInsecureContent, A.PdfViewerEnabled, A.NavigateOnDropEnabled):
+            s.setAttribute(attr, False)
         self.page().setBackgroundColor(Qt.transparent)
+        self.setAcceptDrops(False)
         self.setHtml(PAGE, QUrl("about:blank"))
         self.resize(W, H)
         self.move(self.start_pos())
@@ -132,12 +203,15 @@ class Pet(QWebEngineView):
         self.customContextMenuRequested.connect(self.menu)
 
     def start_pos(self):
+        g = QGuiApplication.primaryScreen().availableGeometry()
         try:
             x, y = json.loads(POS.read_text())
-            return QPoint(x, y)
+            x, y = int(x), int(y)
+            if any(sc.availableGeometry().contains(QPoint(x + W // 2, y + H // 2)) for sc in QGuiApplication.screens()):
+                return QPoint(x, y)
         except Exception:
-            g = QGuiApplication.primaryScreen().availableGeometry()
-            return QPoint(g.right() - W - 24, g.bottom() - H - 24)
+            pass
+        return QPoint(g.right() - W - 24, g.bottom() - H - 24)
 
     def moveEvent(self, e):
         super().moveEvent(e)
@@ -154,10 +228,13 @@ class Pet(QWebEngineView):
         elif a == "voice":
             self.open_claude()
             QTimer.singleShot(1300, press_win_h)
-        elif a in ("pet", "feed", "play", "sleep", "wake"):
-            DIR.mkdir(parents=True, exist_ok=True)
-            with INBOX.open("a", encoding="utf-8") as f:
-                f.write(a + "\n")
+        elif a in ACTIONS:
+            try:
+                DIR.mkdir(parents=True, exist_ok=True)
+                with INBOX.open("a", encoding="utf-8") as f:
+                    f.write(a + "\n")
+            except OSError:
+                pass
 
     def open_claude(self):
         try:
@@ -167,14 +244,18 @@ class Pet(QWebEngineView):
 
     def poll(self, force=False):
         try:
-            d = json.loads(LIVE.read_text(encoding="utf-8"))
+            if LIVE.stat().st_size > MAX_LIVE:
+                return
+            d = clean(json.loads(LIVE.read_text(encoding="utf-8")))
         except Exception:
             return
-        if time.time() * 1000 - d.get("t", 0) > 15000:
+        if d is None:
+            return
+        if time.time() * 1000 - d["t"] > 15000:
             d["caption"] = "Claude is closed"
-            d["pet"] = {**d.get("pet", {}), "asleep": True}
-        self.asleep = bool(d.get("pet", {}).get("asleep"))
-        key = json.dumps([d.get("form"), d.get("caption"), d.get("limits"), d.get("news")])
+            d["pet"]["asleep"] = True
+        self.asleep = d["pet"]["asleep"]
+        key = json.dumps([d["form"], d["caption"], d["limits"], d["news"]])
         if key == self.last and not force:
             return
         self.last = key

@@ -41,6 +41,22 @@ A transparent, always-on-top Scree with a 5-hour usage ring, a chat button and a
 
 Drag Scree anywhere, double-click to pet it, right-click for feed, play, sleep, hide and quit. If you set a custom notes folder in the mod, set the same folder in the `SCREE_DIR` environment variable for the desktop pet.
 
+## Claude Duet and Remote Control
+
+Scree works in sessions you are not typing into. When Claude Duet (or any other Claude session) hands work to a Claude Code session, or you message a session from your phone or the web over Remote Control, Scree shows who is knocking in the pane and in the desktop pet's bubble (violet dot), then reports progress, approvals and "done" as usual. Notes and the pet behave the same way.
+
+- Needs Claude Code 2.1.345 or newer (`claude update`).
+- For Duet to reach a session on your own machine, turn on Remote Control there (`claude remote-control`, or `/remote-control` in a session). Cloud sessions run on Anthropic's machines, so your local notes folder and the desktop pet are not reachable from there.
+- Scree never changes a prompt it did not write and never approves anything on your behalf. Work from Duet goes through the same permission rules as work you type.
+
+## Security
+
+- The desktop pet treats `live.json` as untrusted: it is size-capped, reduced to known fields, drawn as text, and the page runs under a Content-Security-Policy with no network access and no navigation.
+- Scree's display never blocks a tool call or a prompt: if the notes folder is missing, the work carries on.
+- Captions use the tool call's description, never the raw command line, so secrets typed in a command do not reach `live.json`.
+- Notes are single lines; a note or tag cannot forge another entry.
+- Run the tests with `claude plugin test .`.
+
 ## License
 
 MIT
